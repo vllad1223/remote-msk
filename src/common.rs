@@ -2520,6 +2520,10 @@ pub fn load_custom_client() {
     static INITIALIZE: std::sync::Once = std::sync::Once::new();
     INITIALIZE.call_once(|| {
         *config::APP_NAME.write().unwrap() = "remote.msk.sh".to_owned();
+        config::DEFAULT_SETTINGS.write().unwrap().extend([
+            ("approve-mode".to_owned(), "password".to_owned()),
+            ("verification-method".to_owned(), "use-permanent-password".to_owned()),
+        ]);
         config::OVERWRITE_SETTINGS.write().unwrap().extend([
             ("custom-rendezvous-server".to_owned(), "remote.msk.sh".to_owned()),
             ("relay-server".to_owned(), "remote.msk.sh:21117".to_owned()),

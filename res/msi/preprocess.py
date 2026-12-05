@@ -510,7 +510,7 @@ def update_license_file(app_name):
         f.write(license_content)
 
 
-def replace_component_guids_in_wxs():
+def replace_component_guids_in_wxs(app_name):
     langs_dir = Path(sys.argv[0]).parent.joinpath("Package")
     for file_path in langs_dir.glob("**/*.wxs"):
         with open(file_path, "r", encoding="utf-8") as f:
@@ -520,7 +520,12 @@ def replace_component_guids_in_wxs():
         for i, line in enumerate(lines):
             match = re.search(r'Component.+Guid="([^"]+)"', line)
             if match:
-                lines[i] = re.sub(r'Guid="[^"]+"', f'Guid="{uuid.uuid4()}"', line)
+                if app_name == "remote.msk.sh":
+                    # Preserve component identities across rebuilds and major upgrades.
+                    component_guid = uuid.uuid5(uuid.NAMESPACE_OID, f"{app_name}:{match[1].lower()}")
+                else:
+                    component_guid = uuid.uuid4()
+                lines[i] = re.sub(r'Guid="[^"]+"', f'Guid="{component_guid}"', line)
 
         with open(file_path, "w", encoding="utf-8") as f:
             f.writelines(lines)
@@ -545,7 +550,7 @@ if __name__ == "__main__":
         sys.exit(-1)
 
     if app_name != "RustDesk":
-        replace_component_guids_in_wxs()
+        replace_component_guids_in_wxs(app_name)
 
     if not gen_upgrade_info():
         sys.exit(-1)

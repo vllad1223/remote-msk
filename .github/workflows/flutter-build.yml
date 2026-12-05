@@ -464,7 +464,7 @@ jobs:
           path: "./rustdesk"
 
       - name: Upload unsigned
-        if: env.UPLOAD_ARTIFACT == 'true'
+        if: github.event_name != 'workflow_dispatch' && env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: rustdesk-unsigned-windows-${{ matrix.job.arch }}
@@ -522,7 +522,7 @@ jobs:
 
       - name: Build self-extracted executable
         shell: bash
-        if: env.UPLOAD_ARTIFACT == 'true'
+        if: github.event_name != 'workflow_dispatch' && env.UPLOAD_ARTIFACT == 'true'
         run: |
           sed -i '/dpiAware/d' res/manifest.xml
           pushd ./libs/portable
@@ -541,23 +541,32 @@ jobs:
           # Keep the action's default x86 MSBuild for the existing x64 MSI job.
           msbuild-architecture: ${{ matrix.job.arch == 'aarch64' && 'arm64' || 'x86' }}
 
-      - name: Build msi
-        # Builds the MSI for the matrix arch. res/msi (WiX v4 + native CustomActions) carries
-        # both x64 and ARM64 platform configs; WcaUtil/DUtil ship arm64 libs. msbuild platform
-        # is x64 / ARM64; the produced Package.msi is globbed since its bin/<platform>/ dir varies.
+      - name: Build MSI
         if: env.UPLOAD_ARTIFACT == 'true'
         run: |
-          pushd ./res/msi
-          Copy-Item ../../rustdesk/rustdesk.exe ../../rustdesk/remote.msk.sh.exe
-          Remove-Item ../../rustdesk/rustdesk.exe
-          python preprocess.py --arp -d ../../rustdesk --app-name remote.msk.sh
-          nuget restore msi.sln
-          $msiPlatform = if ('${{ matrix.job.arch }}' -eq 'aarch64') { 'ARM64' } else { 'x64' }
-          msbuild msi.sln -p:Configuration=Release -p:Platform=$msiPlatform /p:TargetVersion=Windows10
-          $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
-          mv $msi.FullName ../../SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi
-          sha256sum ../../SignOutput/rustdesk-*.msi
-          Move-Item ../../rustdesk/remote.msk.sh.exe ../../rustdesk/rustdesk.exe
+          New-Item -ItemType Directory -Force ./SignOutput | Out-Null
+          Push-Location ./res/msi
+          Move-Item ../../rustdesk/rustdesk.exe ../../rustdesk/remote.msk.sh.exe
+          try {
+            python preprocess.py --arp -d ../../rustdesk --app-name remote.msk.sh
+            if ($LASTEXITCODE -ne 0) { throw "MSI preprocessing failed: $LASTEXITCODE" }
+            nuget restore msi.sln
+            if ($LASTEXITCODE -ne 0) { throw "NuGet restore failed: $LASTEXITCODE" }
+            $msiPlatform = if ('${{ matrix.job.arch }}' -eq 'aarch64') { 'ARM64' } else { 'x64' }
+            msbuild msi.sln -p:Configuration=Release -p:Platform=$msiPlatform /p:TargetVersion=Windows10
+            if ($LASTEXITCODE -ne 0) { throw "MSI build failed: $LASTEXITCODE" }
+            $msi = @(Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi)
+            if ($msi.Count -ne 1) { throw "Expected one built MSI, found $($msi.Count)" }
+            Move-Item $msi[0].FullName ../../SignOutput/remote-msk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi
+          } finally {
+            Move-Item ../../rustdesk/remote.msk.sh.exe ../../rustdesk/rustdesk.exe
+            Pop-Location
+          }
+
+      - name: Verify unattended MSI on Windows
+        if: github.event_name == 'workflow_dispatch' && inputs.upload-artifact
+        shell: pwsh
+        run: ./res/msi/verify-unattended.ps1 -MsiPath ./SignOutput/remote-msk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi
 
       - name: Build pre-built MSI template
         # Two things this works around: preprocess.py rewrites res/msi in place, so the
@@ -626,15 +635,15 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: windows-flutter-${{ matrix.job.arch }}-msi
-          path: ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi
+          path: ./SignOutput/remote-msk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi
           if-no-files-found: error
 
-      - name: Upload remote.msk.sh Windows installers
+      - name: Upload remote.msk.sh MSI
         if: github.event_name == 'workflow_dispatch' && inputs.upload-artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: remote-msk-windows-${{ matrix.job.arch }}
-          path: ./SignOutput/
+          path: ./SignOutput/*.msi
           if-no-files-found: error
 
       - name: Publish Release
@@ -644,7 +653,7 @@ jobs:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
           files: |
-            ./SignOutput/rustdesk-*.msi
+            ./SignOutput/remote-msk-*.msi
             ./SignOutput/rustdesk-*.exe
 
   # The fallback for the flutter version, we use Sciter for 32bit Windows.

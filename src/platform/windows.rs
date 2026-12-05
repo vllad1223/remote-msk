@@ -100,6 +100,7 @@ use windows_service::{
 use winreg::{enums::*, RegKey};
 
 mod acl;
+mod managed_password;
 pub(crate) mod installer_files;
 mod installer_handoff;
 mod installer_shell;
@@ -691,6 +692,18 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
         wait_hint: Duration::default(),
         process_id: None,
     };
+
+    if crate::get_app_name() == "remote.msk.sh" {
+        if let Err(error) = managed_password::initialize() {
+            status_handle.set_service_status(ServiceStatus {
+                current_state: ServiceState::Stopped,
+                controls_accepted: ServiceControlAccept::empty(),
+                exit_code: ServiceExitCode::ServiceSpecific(1),
+                ..next_status
+            })?;
+            return Err(error);
+        }
+    }
 
     // Tell the system that the service is running now
     status_handle.set_service_status(next_status)?;

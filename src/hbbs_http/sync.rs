@@ -100,10 +100,13 @@ impl InfoUploaded {
 #[cfg(not(any(target_os = "ios")))]
 #[tokio::main(flavor = "current_thread")]
 async fn start_hbbs_sync_async() {
-    let mut interval = crate::rustdesk_interval(tokio::time::interval_at(
-        Instant::now() + TIME_CONN,
-        TIME_CONN,
-    ));
+    // Start inventory enrollment as soon as the Windows service launches its host.
+    let first_tick = if cfg!(windows) {
+        Instant::now()
+    } else {
+        Instant::now() + TIME_CONN
+    };
+    let mut interval = crate::rustdesk_interval(tokio::time::interval_at(first_tick, TIME_CONN));
     let mut last_sent = None;
     let mut info_uploaded = InfoUploaded::default();
     let mut sysinfo_ver = "".to_owned();
