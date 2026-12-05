@@ -2515,6 +2515,21 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
     ThrottledInterval::new(i)
 }
 
+#[cfg(windows)]
+pub fn load_custom_client() {
+    static INITIALIZE: std::sync::Once = std::sync::Once::new();
+    INITIALIZE.call_once(|| {
+        *config::APP_NAME.write().unwrap() = "remote.msk.sh".to_owned();
+        config::OVERWRITE_SETTINGS.write().unwrap().extend([
+            ("custom-rendezvous-server".to_owned(), "remote.msk.sh".to_owned()),
+            ("relay-server".to_owned(), "remote.msk.sh:21117".to_owned()),
+            ("api-server".to_owned(), "https://remote.msk.sh".to_owned()),
+            ("key".to_owned(), include_str!("../res/remote-msk-server.pub").trim().to_owned()),
+        ]);
+    });
+}
+
+#[cfg(not(windows))]
 pub fn load_custom_client() {
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {

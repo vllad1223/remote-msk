@@ -2641,13 +2641,25 @@ class _AboutState extends State<_About> {
       final scrollController = ScrollController();
       return SingleChildScrollView(
         controller: scrollController,
-        child: _Card(title: translate('About RustDesk'), children: [
+        child: _Card(
+            title: isWindows ? 'О remote.msk.sh' : translate('About RustDesk'),
+            children: [
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const SizedBox(
                 height: 8.0,
               ),
+              if (isWindows) ...[
+                const Text('на основе RustDesk'),
+                InkWell(
+                  onTap: () => launchUrlString(
+                    const String.fromEnvironment('REMOTE_MSK_SOURCE_URL'),
+                  ),
+                  child: const Text('Исходный код (AGPL)', style: linkStyle)
+                      .marginSymmetric(vertical: 4.0),
+                ),
+              ],
               SelectionArea(
                   child: Text('${translate('Version')}: $version')
                       .marginSymmetric(vertical: 4.0)),

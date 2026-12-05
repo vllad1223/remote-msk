@@ -873,7 +873,12 @@ def build_flutter_windows(version, features, skip_portable_pack):
             print("cargo build failed, please check rust source code.")
             exit(-1)
     os.chdir('flutter')
-    system2('flutter build windows --release')
+    source_url = os.environ.get('REMOTE_MSK_SOURCE_URL')
+    if not source_url and os.environ.get('GITHUB_REPOSITORY'):
+        source_url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}"
+    if not source_url or not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+", source_url):
+        raise SystemExit('Set REMOTE_MSK_SOURCE_URL to the GitHub URL of the source fork.')
+    system2(f'flutter build windows --release --dart-define=REMOTE_MSK_SOURCE_URL={source_url}')
     os.chdir('..')
     shutil.copy2('target/release/deps/dylib_virtual_display.dll',
                  flutter_build_dir_2)
