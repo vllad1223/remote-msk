@@ -1054,6 +1054,10 @@ async fn handle(data: Data, stream: &mut Connection) {
                         let affected = crate::trusted_devices::config::changes_password(&value);
                         updated =
                             match crate::trusted_devices::config::update_auth(affected, move || {
+                                #[cfg(windows)]
+                                if crate::platform::windows::managed_password::enabled() {
+                                    return crate::platform::windows::managed_password::set_local_password(&value);
+                                }
                                 crate::trusted_devices::config::set_password(&value)
                             })
                             .await

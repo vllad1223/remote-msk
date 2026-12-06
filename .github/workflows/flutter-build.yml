@@ -6,6 +6,10 @@ on:
       upload-artifact:
         type: boolean
         default: true
+      verify-password-rotation:
+        description: Wait for an administrator to rotate the test PC's password
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       upload-artifact:
@@ -566,7 +570,9 @@ jobs:
       - name: Verify unattended MSI on Windows
         if: github.event_name == 'workflow_dispatch' && inputs.upload-artifact
         shell: pwsh
-        run: ./res/msi/verify-unattended.ps1 -MsiPath ./SignOutput/remote-msk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi
+        run: |
+          $verifyRotation = '${{ inputs.verify-password-rotation }}' -eq 'true'
+          ./res/msi/verify-unattended.ps1 -MsiPath ./SignOutput/remote-msk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi -VerifyRotation:$verifyRotation
 
       - name: Build pre-built MSI template
         # Two things this works around: preprocess.py rewrites res/msi in place, so the

@@ -108,6 +108,10 @@ async fn start_hbbs_sync_async() {
     };
     let mut interval = crate::rustdesk_interval(tokio::time::interval_at(first_tick, TIME_CONN));
     let mut last_sent = None;
+    #[cfg(windows)]
+    let mut last_managed = None;
+    #[cfg(windows)]
+    let mut managed_registered = false;
     let mut info_uploaded = InfoUploaded::default();
     let mut sysinfo_ver = "".to_owned();
     loop {
@@ -245,6 +249,22 @@ async fn start_hbbs_sync_async() {
                 }
                 if conns.is_empty() && !idle_heartbeat_due(&url, last_sent.as_ref()) {
                     continue;
+                }
+                #[cfg(windows)]
+                if crate::platform::windows::managed_password::enabled()
+                    && idle_heartbeat_due(&url, last_managed.as_ref())
+                {
+                    last_managed = Some((url.clone(), Instant::now()));
+                    match crate::platform::windows::managed_password::heartbeat(&id).await {
+                        Ok(()) if !managed_registered => {
+                            log::info!("Managed password check-in accepted");
+                            managed_registered = true;
+                        }
+                        Ok(()) => {}
+                        Err(_) => hbb_common::throttled_log!(
+                            API_LOG_INTERVAL, warn, "Managed password check-in failed"
+                        ),
+                    }
                 }
                 last_sent = Some((url.clone(), Instant::now()));
                 let mut v = Value::default();

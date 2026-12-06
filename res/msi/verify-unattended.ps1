@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$MsiPath)
+param([Parameter(Mandatory)][string]$MsiPath, [switch]$VerifyRotation)
 
 $ErrorActionPreference = 'Stop'
 $msi = (Resolve-Path -LiteralPath $MsiPath).Path
@@ -20,6 +20,16 @@ function Get-PasswordVerifier([string]$ConfigPath) {
     $value = & python -c "import sys,tomllib; print(tomllib.load(open(sys.argv[1], 'rb')).get('password', ''))" $ConfigPath
     if ($LASTEXITCODE -ne 0) { throw 'Unable to parse the installed configuration' }
     return $value
+}
+
+function Test-ServerLog([string]$Message) {
+    $files = @($profiles | ForEach-Object {
+        $logPath = Join-Path $_ 'log\server'
+        if (Test-Path -LiteralPath $logPath) {
+            Get-ChildItem -LiteralPath $logPath -Recurse -File
+        }
+    })
+    return $files.Count -gt 0 -and (Select-String -Path $files.FullName -SimpleMatch $Message -Quiet)
 }
 
 try {
@@ -51,16 +61,28 @@ try {
 
     $deadline = (Get-Date).AddMinutes(3)
     do {
-        $logs = @($profiles | ForEach-Object {
-            $logPath = Join-Path $_ 'log\server'
-            if (Test-Path -LiteralPath $logPath) {
-                Get-ChildItem -LiteralPath $logPath -Recurse -File
-            }
-        })
-        $registered = $logs.Count -gt 0 -and (Select-String -Path $logs.FullName -SimpleMatch 'sysinfo updated' -Quiet)
+        $registered = (Test-ServerLog 'sysinfo updated') -and (Test-ServerLog 'Managed password check-in accepted')
         if (-not $registered) { Start-Sleep -Seconds 2 }
     } until ($registered -or (Get-Date) -ge $deadline)
     if (-not $registered) { throw 'The installed host did not receive a registration acknowledgement from remote.msk.sh' }
+
+    if ($VerifyRotation) {
+        $deviceId = & python -c "import sys,tomllib; print(tomllib.load(open(sys.argv[1], 'rb')).get('id', ''))" $config
+        Write-Output "Waiting for password rotation on the Windows test PC ${deviceId}."
+        $deadline = (Get-Date).AddMinutes(8)
+        do {
+            $rotated = Test-ServerLog 'Managed password rotation applied'
+            if (-not $rotated) { Start-Sleep -Seconds 2 }
+        } until ($rotated -or (Get-Date) -ge $deadline)
+        if (-not $rotated) { throw 'The installed host did not apply the queued rotation' }
+        $rotatedVerifier = Get-PasswordVerifier $config
+        if (-not $rotatedVerifier -or $rotatedVerifier -ceq $before) {
+            throw 'The server-issued rotation did not change the stored password verifier'
+        }
+        $before = $rotatedVerifier
+        Start-Sleep -Seconds 20
+        Write-Output 'Server-issued rotation changed the stored Windows password.'
+    }
 
     Restart-Service -Name $serviceName
     $after = Get-PasswordVerifier $config

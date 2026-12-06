@@ -100,7 +100,7 @@ use windows_service::{
 use winreg::{enums::*, RegKey};
 
 mod acl;
-mod managed_password;
+pub(crate) mod managed_password;
 pub(crate) mod installer_files;
 mod installer_handoff;
 mod installer_shell;
