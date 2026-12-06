@@ -553,9 +553,25 @@ fn service_main(arguments: Vec<OsString>) {
     }
 }
 
+fn service_name() -> String {
+    let app_name = crate::get_app_name();
+    if app_name == "remote.msk.sh" {
+        return "RemoteMSK".to_owned();
+    }
+    app_name
+}
+
+fn service_display_name() -> String {
+    let app_name = crate::get_app_name();
+    if app_name == "remote.msk.sh" {
+        return app_name;
+    }
+    format!("{app_name} Service")
+}
+
 pub fn start_os_service() {
     if let Err(e) =
-        windows_service::service_dispatcher::start(crate::get_app_name(), ffi_service_main)
+        windows_service::service_dispatcher::start(service_name(), ffi_service_main)
     {
         log::error!("start_service failed: {}", e);
     }
@@ -675,7 +691,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     };
 
     // Register system service event handler
-    let status_handle = service_control_handler::register(crate::get_app_name(), event_handler)?;
+    let status_handle = service_control_handler::register(service_name(), event_handler)?;
 
     let next_status = ServiceStatus {
         // Should match the one from system service registry
@@ -711,6 +727,14 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     let mut session_id = unsafe { get_current_session(share_rdp()) };
     log::info!("session id {}", session_id);
     let mut h_process = launch_server(session_id, true).await.unwrap_or(NULL);
+    if crate::get_app_name() == "remote.msk.sh" && is_session_prelogin(session_id) == Some(false) {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe) = exe.to_str() {
+                // Use the signed-in user's token. A silent MSI never opens the main window.
+                allow_err!(run_exe_in_session(exe, vec!["--tray"], session_id, true));
+            }
+        }
+    }
     let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
     let mut stored_usid = None;
     loop {
@@ -937,6 +961,7 @@ pub fn run_exe_in_session(
             io::Error::last_os_error()
         );
     }
+    unsafe { CloseHandle(h) };
     Ok(None)
 }
 
@@ -3675,7 +3700,7 @@ reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
 
     let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
     let restore_service_cmd = if is_service_running {
-        format!("sc start {}", &app_name)
+        format!("sc start {}", service_name())
     } else {
         "".to_owned()
     };
@@ -3707,7 +3732,7 @@ reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
     let cmds = format!(
         "
 chcp 65001
-sc stop {app_name}
+sc stop {service_name}
 taskkill /F /IM {app_name}.exe{filter}
 {reg_cmd}
 {copy_exe}
@@ -3719,6 +3744,7 @@ taskkill /F /IM {app_name}.exe{filter}
 {sleep}
     ",
         app_name = app_name,
+        service_name = service_name(),
         copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
         rename_exe = rename_exe_cmd(&src_exe, &path)?,
         remove_meta_toml = remove_meta_toml_cmd(is_msi.unwrap_or(true), &path),
@@ -4085,11 +4111,11 @@ pub fn handle_service_control() -> Option<std::process::ExitCode> {
 }
 
 fn service_control_command(operation: &str, exe: &str, installed_now: bool) -> ResultType<String> {
-    let app_name = crate::get_app_name();
+    let service_name = service_name();
     let is_create = matches!(operation, "create-service" | "create-service-with-rollback");
     let legacy = match operation {
         "create-service" | "create-service-with-rollback" => get_create_service(exe),
-        "remove" => format!("sc stop {app_name}\r\nsc delete {app_name}"),
+        "remove" => format!("sc stop {service_name}\r\nsc delete {service_name}"),
         _ => bail!("Unsupported service operation: {operation}"),
     };
     if legacy.is_empty() || (is_create && Config::get_option("stop-service") == "Y") {
@@ -4115,7 +4141,7 @@ fn service_control_command(operation: &str, exe: &str, installed_now: bool) -> R
         String::new()
     };
     Ok(format!(
-        "start \"\" /b /wait \"{exe}\" --service-control {operation} \"{app_name}\"{executable_argument}\r\n\
+        "start \"\" /b /wait \"{exe}\" --service-control {operation} \"{service_name}\"{executable_argument}\r\n\
          if not \"%errorlevel%\"==\"0\" exit /b %errorlevel%"
     ))
 }
@@ -4131,14 +4157,15 @@ fn get_import_config(exe: &str) -> String {
     let config_path = Config::file();
     let config_path = escape_nested_cmd_ampersands(config_path.to_str().unwrap_or(""));
     format!("
-sc stop {app_name}
-sc delete {app_name}
-sc create {app_name} binpath= \"\\\"{exe}\\\" --import-config \\\"{config_path}\\\"\" start= auto DisplayName= \"{app_name} Service\"
-sc start {app_name}
-sc stop {app_name}
-sc delete {app_name}
+sc stop {service_name}
+sc delete {service_name}
+sc create {service_name} binpath= \"\\\"{exe}\\\" --import-config \\\"{config_path}\\\"\" start= auto DisplayName= \"{display_name}\"
+sc start {service_name}
+sc stop {service_name}
+sc delete {service_name}
 ",
-    app_name = crate::get_app_name(),
+    service_name = service_name(),
+    display_name = service_display_name(),
 )
 }
 
@@ -4154,10 +4181,11 @@ if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{ap
     } else {
         let exe = escape_nested_cmd_ampersands(exe);
         format!("
-sc create {app_name} binpath= \"\\\"{exe}\\\" --service\" start= auto DisplayName= \"{app_name} Service\"
-sc start {app_name}
+sc create {service_name} binpath= \"\\\"{exe}\\\" --service\" start= auto DisplayName= \"{display_name}\"
+sc start {service_name}
 ",
-    app_name = crate::get_app_name())
+    service_name = service_name(),
+    display_name = service_display_name())
     }
 }
 
@@ -4367,7 +4395,7 @@ fn get_uninstall_amyuni_idd() -> String {
 
 #[inline]
 pub fn is_self_service_running() -> bool {
-    is_service_running(&crate::get_app_name())
+    is_service_running(&service_name())
 }
 
 pub fn is_service_running(service_name: &str) -> bool {
@@ -4379,7 +4407,7 @@ pub fn is_service_running(service_name: &str) -> bool {
 
 pub fn is_installed_daemon() -> bool {
     const SERVICE_QUERY_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
-    let service_name = crate::get_app_name();
+    let service_name = service_name();
     let service = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .and_then(|manager| manager.open_service(&service_name, ServiceAccess::QUERY_STATUS));
     match service {

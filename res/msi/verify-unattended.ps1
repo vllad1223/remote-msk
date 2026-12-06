@@ -2,7 +2,7 @@ param([Parameter(Mandatory)][string]$MsiPath)
 
 $ErrorActionPreference = 'Stop'
 $msi = (Resolve-Path -LiteralPath $MsiPath).Path
-$serviceName = 'remote.msk.sh'
+$serviceName = 'RemoteMSK'
 $registryPath = 'HKLM:\SOFTWARE\remote.msk.sh\Enrollment'
 $profiles = @(
     "$env:WINDIR\ServiceProfiles\LocalService\AppData\Roaming\remote.msk.sh",
@@ -28,6 +28,14 @@ try {
     if ($service.Status -ne 'Running' -or $service.StartType -ne 'Automatic') {
         throw 'msiexec /qn did not start an automatic service'
     }
+    if ($service.Name -cne $serviceName -or $service.DisplayName -cne 'remote.msk.sh') {
+        throw 'The Windows service name or display name is incorrect'
+    }
+    $startup = [Environment]::GetFolderPath('CommonStartup')
+    if (-not (Test-Path -LiteralPath (Join-Path $startup 'remote.msk.sh Tray.lnk'))) {
+        throw 'The normal tray shortcut is missing from the all-users Startup folder'
+    }
+
     $credential = Get-ItemPropertyValue -Path $registryPath -Name 'BootstrapPassword'
     if ($credential -isnot [byte[]] -or $credential.Length -lt 32) {
         throw 'The LocalSystem service did not provision an encrypted bootstrap password'

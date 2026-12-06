@@ -10,9 +10,9 @@
 					<!--<fire:FirewallException Id="AppEx" Name="$(var.Product) Service" Scope="any" IgnoreFailure="yes" />-->
 				</File>
 				<?if $(var.Product) = "remote.msk.sh" ?>
-				<ServiceInstall Id="RemoteMskServiceInstall" Name="$(var.Product)" DisplayName="$(var.Product) Service"
+				<ServiceInstall Id="RemoteMskServiceInstall" Name="RemoteMSK" DisplayName="$(var.Product)"
 					Type="ownProcess" Start="auto" ErrorControl="normal" Vital="yes" Arguments="--service" />
-				<ServiceControl Id="RemoteMskServiceControl" Name="$(var.Product)"
+				<ServiceControl Id="RemoteMskServiceControl" Name="RemoteMSK"
 					Start="install" Stop="both" Remove="uninstall" Wait="yes" />
 				<?endif?>
 			</Component>
@@ -29,7 +29,11 @@
 		<Property Id="TerminateProcesses" Value="AppTest.exe" />
 		<CustomAction Id="TerminateProcesses.SetParam" Return="check" Property="TerminateProcesses" Value="$(var.Product).exe" />
 		<CustomAction Id="TerminateBrokers.SetParam" Return="check" Property="TerminateProcesses" Value="RuntimeBroker_rustdesk.exe" />
+		<?if $(var.Product) = "remote.msk.sh" ?>
+		<CustomAction Id="SetPropertyIsServiceRunning.SetParam.AppName" Return="check" Property="AppName" Value="RemoteMSK" />
+		<?else?>
 		<CustomAction Id="SetPropertyIsServiceRunning.SetParam.AppName" Return="check" Property="AppName" Value="$(var.Product)" />
+		<?endif?>
 		<CustomAction Id="SetPropertyIsServiceRunning.SetParam.PropertyName" Return="check" Property="PropertyName" Value="STOP_SERVICE" />
 		<CustomAction Id="SetPropertyServiceStop.SetParam.ConfigFile" Return="check" Property="ConfigFile" Value="[AppDataFolder]$(var.Product)\config\$(var.Product)2.toml" />
 		<CustomAction Id="SetPropertyServiceStop.SetParam.ConfigKey" Return="check" Property="ConfigKey" Value="stop-service" />
