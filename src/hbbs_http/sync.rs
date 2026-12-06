@@ -112,6 +112,8 @@ async fn start_hbbs_sync_async() {
     let mut last_managed = None;
     #[cfg(windows)]
     let mut managed_registered = false;
+    #[cfg(windows)]
+    let mut managed_heartbeat = crate::platform::windows::managed_password::Heartbeat::default();
     let mut info_uploaded = InfoUploaded::default();
     let mut sysinfo_ver = "".to_owned();
     loop {
@@ -255,7 +257,7 @@ async fn start_hbbs_sync_async() {
                     && idle_heartbeat_due(&url, last_managed.as_ref())
                 {
                     last_managed = Some((url.clone(), Instant::now()));
-                    match crate::platform::windows::managed_password::heartbeat(&id).await {
+                    match managed_heartbeat.send(&id).await {
                         Ok(()) if !managed_registered => {
                             log::info!("Managed password check-in accepted");
                             managed_registered = true;

@@ -2,7 +2,10 @@ use hbb_common::{
     anyhow::Context,
     bail,
     config::{compute_permanent_password_h1, decode_permanent_password_h1_from_storage, Config},
-    sodiumoxide::{self, crypto::sign},
+    sodiumoxide::{
+        self,
+        crypto::{hash::sha256, sign},
+    },
     ResultType,
 };
 use serde::{Deserialize, Serialize};
@@ -211,6 +214,10 @@ struct Challenge {
 struct HeartbeatReply {
     accepted: bool,
     rotation: Option<Rotation>,
+    #[serde(default)]
+    supports_unchanged: bool,
+    #[serde(default)]
+    password_required: bool,
 }
 
 #[derive(Deserialize)]
@@ -219,65 +226,90 @@ struct Rotation {
     password: String,
 }
 
-pub(crate) async fn heartbeat(id: &str) -> ResultType<()> {
-    let http = HTTP
-        .as_ref()
-        .map_err(|_| hbb_common::anyhow::anyhow!("Managed HTTPS setup failed"))?;
-    let post = || http.post(URL).header("X-Remote-MSK-Managed", "1");
-    let uuid = crate::encode64(hbb_common::get_uuid());
-    let challenge: Challenge = post()
-        .json(&json!({"id": id, "uuid": uuid}))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let (payload, signature) = hbb_common::tokio::task::spawn_blocking({
-        let id = id.to_owned();
-        move || -> ResultType<(String, String)> {
-            let _guard = PASSWORD_WRITE.lock().unwrap();
-            let state = current_state(&enrollment()?)?;
-            let password = state
-                .password
-                .as_deref()
-                .filter(|password| matches_current(password));
-            if password.is_some() {
-                verify_persisted()?;
+#[derive(Default)]
+pub(crate) struct Heartbeat {
+    reported: Option<(String, sha256::Digest)>,
+}
+
+impl Heartbeat {
+    pub(crate) async fn send(&mut self, id: &str) -> ResultType<()> {
+        let http = HTTP
+            .as_ref()
+            .map_err(|_| hbb_common::anyhow::anyhow!("Managed HTTPS setup failed"))?;
+        let post = || http.post(URL).header("X-Remote-MSK-Managed", "1");
+        let uuid = crate::encode64(hbb_common::get_uuid());
+        let challenge: Challenge = post()
+            .json(&json!({"id": id, "uuid": uuid}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let (payload, signature, fingerprint) = hbb_common::tokio::task::spawn_blocking({
+            let id = id.to_owned();
+            let reported = self.reported.as_ref().and_then(|(previous_id, hash)| {
+            (previous_id == &id).then_some(*hash)
+            });
+            move || -> ResultType<_> {
+                let _guard = PASSWORD_WRITE.lock().unwrap();
+                let state = current_state(&enrollment()?)?;
+                let password = state
+                    .password
+                    .as_deref()
+                    .filter(|password| matches_current(password));
+                if password.is_some() {
+                    verify_persisted()?;
+                }
+                let fingerprint = password.map(|p| {
+                    let mut hash = sha256::State::new();
+                    hash.update(p.as_bytes());
+                    hash.update(b"\0");
+                    hash.update(state.rotation_id.as_bytes());
+                    hash.finalize()
+                });
+                let unchanged = fingerprint.is_some() && fingerprint == reported;
+                let to_report = password.filter(|_| !unchanged);
+                let mut payload = serde_json::to_vec(&json!({
+                    "id": id,
+                    "uuid": uuid,
+                    "challenge": challenge.challenge,
+                    "password": to_report,
+                    "rotation_id": to_report.map(|_| &state.rotation_id),
+                    "unchanged": unchanged,
+                }))?;
+                let key_pair = Config::get_key_pair();
+                let key =
+                    sign::SecretKey::from_slice(&key_pair.0).context("Device signing key is missing")?;
+                let mut message = SIGNING_DOMAIN.to_vec();
+                message.extend_from_slice(&payload);
+                let signature = sign::sign_detached(&message, &key);
+                let encoded = crate::encode64(&payload);
+                sodiumoxide::utils::memzero(&mut payload);
+                sodiumoxide::utils::memzero(&mut message);
+                Ok((encoded, crate::encode64(signature.to_bytes()), fingerprint))
             }
-            let mut payload = serde_json::to_vec(&json!({
-                "id": id,
-                "uuid": uuid,
-                "challenge": challenge.challenge,
-                "password": password,
-                "rotation_id": password.map(|_| &state.rotation_id),
-            }))?;
-            let key_pair = Config::get_key_pair();
-            let key =
-                sign::SecretKey::from_slice(&key_pair.0).context("Device signing key is missing")?;
-            let mut message = SIGNING_DOMAIN.to_vec();
-            message.extend_from_slice(&payload);
-            let signature = sign::sign_detached(&message, &key);
-            let encoded = crate::encode64(&payload);
-            sodiumoxide::utils::memzero(&mut payload);
-            sodiumoxide::utils::memzero(&mut message);
-            Ok((encoded, crate::encode64(signature.to_bytes())))
+        })
+        .await??;
+        let reply: HeartbeatReply = post()
+            .json(&json!({"payload": payload, "signature": signature}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if !reply.accepted {
+            bail!("Managed password check-in was not accepted");
         }
-    })
-    .await??;
-    let reply: HeartbeatReply = post()
-        .json(&json!({"payload": payload, "signature": signature}))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    if !reply.accepted {
-        bail!("Managed password check-in was not accepted");
+        self.reported = if reply.password_required || !reply.supports_unchanged {
+            None
+        } else {
+            fingerprint.map(|hash| (id.to_owned(), hash))
+        };
+        if let Some(rotation) = reply.rotation {
+            hbb_common::tokio::task::spawn_blocking(move || apply_rotation(rotation)).await??;
+        }
+        Ok(())
     }
-    if let Some(rotation) = reply.rotation {
-        hbb_common::tokio::task::spawn_blocking(move || apply_rotation(rotation)).await??;
-    }
-    Ok(())
 }
 
 fn apply_rotation(rotation: Rotation) -> ResultType<()> {
