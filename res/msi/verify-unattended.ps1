@@ -16,6 +16,12 @@ function Invoke-Installer([string]$Operation) {
     }
 }
 
+function Get-PasswordVerifier([string]$ConfigPath) {
+    $value = & python -c "import sys,tomllib; print(tomllib.load(open(sys.argv[1], 'rb')).get('password', ''))" $ConfigPath
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to parse the installed configuration' }
+    return $value
+}
+
 try {
     Invoke-Installer '/i'
     $service = Get-Service -Name $serviceName
@@ -26,12 +32,13 @@ try {
     if ($credential -isnot [byte[]] -or $credential.Length -lt 32) {
         throw 'The LocalSystem service did not provision an encrypted bootstrap password'
     }
-    $config = $profiles |
-        ForEach-Object { Join-Path $_ 'config\remote.msk.sh.toml' } |
-        Where-Object { Test-Path -LiteralPath $_ } |
-        Select-Object -First 1
-    if (-not $config) { throw 'The LocalSystem configuration is missing' }
-    $before = [regex]::Match((Get-Content -Raw -LiteralPath $config), '(?m)^password\s*=\s*"([^"]+)"').Groups[1].Value
+    foreach ($profilePath in $profiles) {
+        $config = Join-Path $profilePath 'config\remote.msk.sh.toml'
+        if (Test-Path -LiteralPath $config) {
+            $before = Get-PasswordVerifier $config
+            if ($before) { break }
+        }
+    }
     if (-not $before) { throw 'The permanent password verifier is missing' }
 
     $deadline = (Get-Date).AddMinutes(3)
@@ -48,7 +55,7 @@ try {
     if (-not $registered) { throw 'The installed host did not receive a registration acknowledgement from remote.msk.sh' }
 
     Restart-Service -Name $serviceName
-    $after = [regex]::Match((Get-Content -Raw -LiteralPath $config), '(?m)^password\s*=\s*"([^"]+)"').Groups[1].Value
+    $after = Get-PasswordVerifier $config
     if ($after -cne $before) { throw 'Restart changed the device password' }
     Write-Output 'Silent installation, automatic service, stable password and server registration verified.'
 }
