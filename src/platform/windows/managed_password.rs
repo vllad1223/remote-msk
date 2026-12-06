@@ -19,6 +19,7 @@ use winreg::{enums::*, RegKey, RegValue};
 const ENROLLMENT_KEY: &str = r"SOFTWARE\remote.msk.sh\Enrollment";
 const PASSWORD_VALUE: &str = "BootstrapPassword";
 const STATE_VALUE: &str = "ManagedPassword";
+const UPDATE_VALUE: &str = "ManagedPasswordUpdate";
 const URL: &str = "https://remote.msk.sh/api/heartbeat";
 const SIGNING_DOMAIN: &[u8] = b"remote.msk.sh/managed-password/v1\0";
 static PASSWORD_WRITE: Mutex<()> = Mutex::new(());
@@ -91,7 +92,7 @@ fn verify_persisted() -> ResultType<()> {
     let (storage, salt) = Config::get_local_permanent_password_storage_and_salt();
     let persisted_value = |key| persisted.get(key).and_then(hbb_common::toml::Value::as_str);
     if persisted_value("password").unwrap_or_default() != storage
-        || persisted_value("salt") != Some(salt.as_str())
+        || persisted_value("salt").unwrap_or_default() != salt
     {
         bail!("The managed permanent password was not persisted");
     }
@@ -102,45 +103,77 @@ fn enrollment() -> ResultType<RegKey> {
     Ok(RegKey::predef(HKEY_LOCAL_MACHINE).create_subkey(ENROLLMENT_KEY)?.0)
 }
 
-fn load_state() -> ResultType<State> {
-    let registry = enrollment()?;
-    let (value, legacy) = match registry.get_raw_value(STATE_VALUE) {
-        Ok(value) => (value, false),
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            match registry.get_raw_value(PASSWORD_VALUE) {
-                Ok(value) => (value, true),
-                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(State::default()),
-                Err(error) => return Err(error.into()),
-            }
-        }
+fn load_state(registry: &RegKey, name: &str) -> ResultType<Option<State>> {
+    let value = match registry.get_raw_value(name) {
+        Ok(value) => value,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     if value.vtype != REG_BINARY {
         bail!("Invalid managed password registry value");
     }
     let mut plain = unprotect_password(value.bytes)?;
-    let result = if legacy {
-        str::from_utf8(&plain).map(|password| State {
-            password: Some(password.to_owned()),
-            rotation_id: String::new(),
-        }).map_err(Into::into)
+    let result = if name == PASSWORD_VALUE {
+        str::from_utf8(&plain)
+            .map(|password| State {
+                password: Some(password.to_owned()),
+                rotation_id: String::new(),
+            })
+            .map_err(Into::into)
     } else {
         serde_json::from_slice(&plain)
             .map_err(|_| hbb_common::anyhow::anyhow!("Invalid managed password data"))
     };
     sodiumoxide::utils::memzero(&mut plain);
-    result
+    result.map(Some)
 }
 
-fn save_state(state: &State) -> ResultType<()> {
+fn save_state(registry: &RegKey, name: &str, state: &State) -> ResultType<()> {
     let mut plain = serde_json::to_vec(state)?;
     let encrypted = protect_password(&mut plain);
     sodiumoxide::utils::memzero(&mut plain);
-    enrollment()?.set_raw_value(
-        STATE_VALUE,
-        &RegValue { bytes: encrypted?, vtype: REG_BINARY },
+    registry.set_raw_value(
+        name,
+        &RegValue {
+            bytes: encrypted?,
+            vtype: REG_BINARY,
+        },
     )?;
     Ok(())
+}
+
+fn remove_state(registry: &RegKey, name: &str) -> ResultType<()> {
+    match registry.delete_value(name) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn commit_update(registry: &RegKey, state: &State) -> ResultType<()> {
+    save_state(registry, STATE_VALUE, state)?;
+    remove_state(registry, UPDATE_VALUE)?;
+    remove_state(registry, PASSWORD_VALUE)
+}
+
+fn current_state(registry: &RegKey) -> ResultType<State> {
+    if let Some(update) = load_state(registry, UPDATE_VALUE)? {
+        let matches = match update.password.as_deref() {
+            Some(password) => matches_current(password),
+            None => !Config::has_local_permanent_password(),
+        };
+        if matches {
+            verify_persisted()?;
+            commit_update(registry, &update)?;
+            return Ok(update);
+        }
+    }
+    if let Some(bootstrap) = load_state(registry, PASSWORD_VALUE)? {
+        if bootstrap.password.as_deref().is_some_and(matches_current) {
+            return Ok(bootstrap);
+        }
+    }
+    Ok(load_state(registry, STATE_VALUE)?.unwrap_or_default())
 }
 
 fn matches_current(password: &str) -> bool {
@@ -156,12 +189,15 @@ pub(crate) fn set_local_password(password: &str) -> ResultType<bool> {
         password: (!password.is_empty()).then(|| password.to_owned()),
         rotation_id: String::new(),
     };
-    // Persist the DPAPI copy first. A failed/interrupted config write cannot be reported:
-    // the heartbeat matches the saved copy against the live verifier and the on-disk config.
-    save_state(&state)?;
+    // Keep the previous DPAPI copy until the configuration write has been verified.
+    let registry = enrollment()?;
+    save_state(&registry, UPDATE_VALUE, &state)?;
     let accepted = crate::trusted_devices::config::set_password(password)?;
     if accepted {
         verify_persisted()?;
+        commit_update(&registry, &state)?;
+    } else {
+        remove_state(&registry, UPDATE_VALUE)?;
     }
     Ok(accepted)
 }
@@ -184,18 +220,27 @@ struct Rotation {
 }
 
 pub(crate) async fn heartbeat(id: &str) -> ResultType<()> {
-    let http = HTTP.as_ref().map_err(|_| hbb_common::anyhow::anyhow!("Managed HTTPS setup failed"))?;
+    let http = HTTP
+        .as_ref()
+        .map_err(|_| hbb_common::anyhow::anyhow!("Managed HTTPS setup failed"))?;
     let post = || http.post(URL).header("X-Remote-MSK-Managed", "1");
     let uuid = crate::encode64(hbb_common::get_uuid());
     let challenge: Challenge = post()
         .json(&json!({"id": id, "uuid": uuid}))
-        .send().await?.error_for_status()?.json().await?;
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
     let (payload, signature) = hbb_common::tokio::task::spawn_blocking({
         let id = id.to_owned();
         move || -> ResultType<(String, String)> {
             let _guard = PASSWORD_WRITE.lock().unwrap();
-            let state = load_state()?;
-            let password = state.password.as_deref().filter(|password| matches_current(password));
+            let state = current_state(&enrollment()?)?;
+            let password = state
+                .password
+                .as_deref()
+                .filter(|password| matches_current(password));
             if password.is_some() {
                 verify_persisted()?;
             }
@@ -207,7 +252,8 @@ pub(crate) async fn heartbeat(id: &str) -> ResultType<()> {
                 "rotation_id": password.map(|_| &state.rotation_id),
             }))?;
             let key_pair = Config::get_key_pair();
-            let key = sign::SecretKey::from_slice(&key_pair.0).context("Device signing key is missing")?;
+            let key =
+                sign::SecretKey::from_slice(&key_pair.0).context("Device signing key is missing")?;
             let mut message = SIGNING_DOMAIN.to_vec();
             message.extend_from_slice(&payload);
             let signature = sign::sign_detached(&message, &key);
@@ -216,10 +262,15 @@ pub(crate) async fn heartbeat(id: &str) -> ResultType<()> {
             sodiumoxide::utils::memzero(&mut message);
             Ok((encoded, crate::encode64(signature.to_bytes())))
         }
-    }).await??;
+    })
+    .await??;
     let reply: HeartbeatReply = post()
         .json(&json!({"payload": payload, "signature": signature}))
-        .send().await?.error_for_status()?.json().await?;
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
     if !reply.accepted {
         bail!("Managed password check-in was not accepted");
     }
@@ -238,12 +289,17 @@ fn apply_rotation(rotation: Rotation) -> ResultType<()> {
         password: Some(rotation.password),
         rotation_id: rotation.id,
     };
-    let password = state.password.as_deref().context("Missing rotation password")?;
-    save_state(&state)?;
+    let password = state
+        .password
+        .as_deref()
+        .context("Missing rotation password")?;
+    let registry = enrollment()?;
+    save_state(&registry, UPDATE_VALUE, &state)?;
     if !matches_current(password) && !crate::trusted_devices::config::set_password(password)? {
         bail!("Could not apply the managed password rotation");
     }
     verify_persisted()?;
+    commit_update(&registry, &state)?;
     hbb_common::log::info!("Managed password rotation applied");
     Ok(())
 }
